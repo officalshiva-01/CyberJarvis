@@ -29,15 +29,21 @@ logger = get_logger("CyberJarvis.Main")
 EXIT_COMMANDS = {"exit", "quit", "bye", "goodbye", "/bye", "band karo"}
 
 
-def run_terminal_mode(model: str = DEFAULT_MODEL, enable_voice_output: bool = True):
+def run_terminal_mode(
+    model: str = DEFAULT_MODEL,
+    enable_voice_output: bool = True,
+    ask_permission: bool = False,
+):
     """Interactive terminal agent mode with real-time dashboard and optional TTS."""
+    from security.policy import SecurityPolicy
     init_db()
     tts = TextToSpeech() if enable_voice_output else None
 
     def on_status_change(status_text: str):
         print(f"  ⏳ {status_text}")
 
-    gateway = AgentGateway(on_status_change=on_status_change)
+    policy = SecurityPolicy(allow_auto_read=False) if ask_permission else None
+    gateway = AgentGateway(model=model, policy=policy, on_status_change=on_status_change)
     TerminalDashboard.print_banner(mode="TERMINAL INTERACTIVE", model=model)
 
     while True:
@@ -209,15 +215,22 @@ def run_device_inspection():
     AudioDeviceManager.inspect_all_devices(record_duration=2.0)
 
 
-def run_single_command(command: str, model: str = DEFAULT_MODEL, enable_voice_output: bool = False):
+def run_single_command(
+    command: str,
+    model: str = DEFAULT_MODEL,
+    enable_voice_output: bool = False,
+    ask_permission: bool = False,
+):
     """Run a single command non-interactively, render dashboard, and exit."""
+    from security.policy import SecurityPolicy
     init_db()
     tts = TextToSpeech() if enable_voice_output else None
 
     def on_status_change(status_text: str):
         print(f"  ⏳ {status_text}")
 
-    gateway = AgentGateway(on_status_change=on_status_change)
+    policy = SecurityPolicy(allow_auto_read=False) if ask_permission else None
+    gateway = AgentGateway(model=model, policy=policy, on_status_change=on_status_change)
     TerminalDashboard.print_banner(mode="ONE-SHOT COMMAND", model=model)
 
     try:
@@ -244,6 +257,11 @@ def main():
     parser.add_argument("--keep-audio", action="store_true", help="Keep temporary WAV audio file from --audio-test")
     parser.add_argument("--inspect-devices", action="store_true", help="Inspect and probe all available input devices")
     parser.add_argument("--model", type=str, default=DEFAULT_MODEL, help=f"Ollama model (default: {DEFAULT_MODEL})")
+    parser.add_argument(
+        "--ask-permission", "--confirm",
+        action="store_true",
+        help="Require explicit user confirmation before executing any tool (including read-only diagnostics)",
+    )
 
     args = parser.parse_args()
 
@@ -254,12 +272,23 @@ def main():
     elif args.diagnose:
         run_one_shot_diagnosis()
     elif args.command:
-        run_single_command(command=args.command, model=args.model, enable_voice_output=not args.no_tts)
+        run_single_command(
+            command=args.command,
+            model=args.model,
+            enable_voice_output=not args.no_tts,
+            ask_permission=args.ask_permission,
+        )
     elif args.voice:
-        loop = VoiceAssistantLoop(model=args.model)
+        from security.policy import SecurityPolicy
+        policy = SecurityPolicy(allow_auto_read=False) if args.ask_permission else None
+        loop = VoiceAssistantLoop(model=args.model, policy=policy)
         loop.run()
     else:
-        run_terminal_mode(model=args.model, enable_voice_output=not args.no_tts)
+        run_terminal_mode(
+            model=args.model,
+            enable_voice_output=not args.no_tts,
+            ask_permission=args.ask_permission,
+        )
 
 
 if __name__ == "__main__":

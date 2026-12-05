@@ -12,8 +12,9 @@ import json
 from typing import List, Dict, Any, Optional
 import ollama
 
-from config import DEFAULT_MODEL
+from config import DEFAULT_MODEL, OLLAMA_TIMEOUT_SECONDS
 from agent.schemas import AgentPlan, ToolResult, AgentResponse
+from agent.llm_utils import call_with_timeout, get_bounded_ollama_options
 from observability.logging import get_logger
 
 logger = get_logger("CyberJarvis.Evaluator")
@@ -301,16 +302,18 @@ class Evaluator:
         user_content = f"User Request: {user_input}\n\nTool Results:\n{json.dumps(tool_data, default=str)}"
 
         try:
-            resp = ollama.chat(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_content},
-                ],
-                options={
-                    "temperature": 0.1,
-                    "num_predict": 250,
-                },
+            opts = get_bounded_ollama_options({"temperature": 0.1, "num_predict": 250})
+            resp = call_with_timeout(
+                lambda: ollama.chat(
+                    model=self.model,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_content},
+                    ],
+                    options=opts,
+                ),
+                timeout_seconds=OLLAMA_TIMEOUT_SECONDS,
+                label="Ollama evaluator",
             )
             raw = resp.get("message", {}).get("content", "")
 
@@ -408,13 +411,18 @@ class Evaluator:
             system_content += "\nRelevant user facts:\n" + "\n".join(f"- {f}" for f in context_facts)
 
         try:
-            resp = ollama.chat(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": system_content},
-                    {"role": "user", "content": user_input},
-                ],
-                options={"temperature": 0.1, "num_predict": 150},
+            opts = get_bounded_ollama_options({"temperature": 0.1, "num_predict": 150})
+            resp = call_with_timeout(
+                lambda: ollama.chat(
+                    model=self.model,
+                    messages=[
+                        {"role": "system", "content": system_content},
+                        {"role": "user", "content": user_input},
+                    ],
+                    options=opts,
+                ),
+                timeout_seconds=OLLAMA_TIMEOUT_SECONDS,
+                label="Ollama chat",
             )
             reply = resp.get("message", {}).get("content", "")
 

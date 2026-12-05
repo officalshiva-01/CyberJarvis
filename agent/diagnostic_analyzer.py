@@ -84,9 +84,16 @@ class DiagnosticAnalyzer:
             elif r.tool_name == "check_dns_resolution" and isinstance(out, dict):
                 dns_data = out
             elif r.tool_name == "get_top_processes" and isinstance(out, list):
-                # Distinguish between sort_by memory vs cpu
-                if out and "memory_percent" in out[0] and "cpu_percent" in out[0]:
-                    # Check if sorted primarily by cpu or memory
+                # Prefer explicit parameter metadata if available to avoid CPU/memory swap
+                sort_by = None
+                if isinstance(r.verification_details, dict):
+                    sort_by = r.verification_details.get("parameters", {}).get("sort_by")
+                if sort_by == "cpu":
+                    top_cpu_procs = out
+                elif sort_by == "memory":
+                    top_mem_procs = out
+                elif out and "memory_percent" in out[0] and "cpu_percent" in out[0]:
+                    # Fallback heuristic when parameters metadata is unavailable
                     if len(out) >= 2 and out[0]["cpu_percent"] >= out[1]["cpu_percent"] and out[0]["memory_percent"] <= out[1]["memory_percent"]:
                         top_cpu_procs = out
                     elif not top_mem_procs:
@@ -298,6 +305,7 @@ class DiagnosticAnalyzer:
             observations.append(f"Top CPU Consumers: {', '.join(top_names)}")
 
         # --- Determine Overall Status & Primary Issue ---
+        secondary_issues: List[str] = []
         if not metrics_summary:
             status = "unknown"
             primary_issue = "Unable to read system telemetry metrics."

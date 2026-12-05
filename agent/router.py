@@ -559,7 +559,7 @@ class ExecutionRouter:
             return True
 
         # Memory management commands (Phase 7)
-        if text.startswith(("remember this", "remember that", "remember :", "remember:", "forget this", "forget that", "forget :", "forget:")):
+        if text.startswith(("remember this", "remember that", "remember :", "remember:", "forget this", "forget that", "forget :", "forget:", "confirm forget")):
             return True
 
         # Facts: Name

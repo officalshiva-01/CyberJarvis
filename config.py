@@ -15,8 +15,8 @@ GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
 WEATHER_API_KEY = os.getenv("WEATHER_API_KEY", "")
 
 # Security Policy
-AUTO_APPROVE_READ_ONLY = True
-REQUIRE_CONFIRMATION_FOR_MUTATING = True
+AUTO_APPROVE_READ_ONLY = os.getenv("CYBERJARVIS_AUTO_APPROVE_READ_ONLY", "true").lower() in ("true", "1", "yes")
+REQUIRE_CONFIRMATION_FOR_MUTATING = os.getenv("CYBERJARVIS_REQUIRE_CONFIRMATION", "true").lower() in ("true", "1", "yes")
 
 # Voice Engine Settings
 TTS_ENGINE = os.getenv("CYBERJARVIS_TTS", "spd-say")  # Options: spd-say, pyttsx3, none
@@ -36,5 +36,6 @@ if AUDIO_DEVICE is not None:
 # Timeout & Limit settings
 HTTP_TIMEOUT_SECONDS = 10.0
 COMMAND_TIMEOUT_SECONDS = 15.0
+OLLAMA_TIMEOUT_SECONDS = float(os.getenv("CYBERJARVIS_OLLAMA_TIMEOUT", "15.0"))
 MAX_TOOL_ITERATIONS = 8
 MAX_FILE_READ_CHARS = 12000

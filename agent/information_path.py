@@ -11,6 +11,7 @@ import ollama
 
 from config import DEFAULT_MODEL
 from agent.schemas import AgentResponse, AgentPlan
+from agent.llm_utils import call_with_timeout, get_bounded_ollama_options
 from memory import get_facts
 from observability.logging import get_logger
 
@@ -60,13 +61,18 @@ class InformationPathHandler:
         ]
 
         try:
-            resp = ollama.chat(
-                model=self.model,
-                messages=messages,
-                options={
-                    "temperature": 0.3,
-                    "num_predict": 400,  # Bound output tokens to prevent long runaway generation
-                },
+            opts = get_bounded_ollama_options({
+                "temperature": 0.3,
+                "num_predict": 400,  # Bound output tokens to prevent long runaway generation
+            })
+            resp = call_with_timeout(
+                lambda: ollama.chat(
+                    model=self.model,
+                    messages=messages,
+                    options=opts,
+                ),
+                timeout_seconds=self.timeout,
+                label="Ollama information chat",
             )
             llm_ms = (time.perf_counter() - start_t) * 1000
             raw_answer = resp.get("message", {}).get("content", "").strip()

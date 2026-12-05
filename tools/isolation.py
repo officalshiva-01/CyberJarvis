@@ -20,6 +20,7 @@ import os
 import sys
 import time
 import signal
+import threading
 from enum import Enum
 from typing import Callable, Dict, Any, Tuple, Optional
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
@@ -28,6 +29,8 @@ import multiprocessing as mp
 from observability.logging import get_logger
 
 logger = get_logger("CyberJarvis.Isolation")
+
+_FORK_LOCK = threading.Lock()
 
 
 class IsolationMode(str, Enum):
@@ -39,47 +42,55 @@ class IsolationMode(str, Enum):
 def _get_mp_context() -> mp.context.BaseContext:
     """
     Select multiprocessing start method context.
-    Uses 'fork' on Linux for zero-overhead execution of registered tool callables
-    (including closures in test harnesses without pickling restrictions)
-    and clean POSIX process group separation.
+    Uses 'fork' on POSIX/Linux (supporting closures in test harnesses and process groups),
+    and falls back to 'spawn' on platforms without fork (such as Windows).
     """
-    method = os.environ.get("CYBERJARVIS_MP_START_METHOD", "fork")
+    default_method = "fork" if os.name == "posix" else "spawn"
+    method = os.environ.get("CYBERJARVIS_MP_START_METHOD", default_method)
     try:
         return mp.get_context(method)
     except ValueError:
-        return mp.get_context("fork")
+        return mp.get_context(default_method)
 
 
 def terminate_process_tree(pid: int, grace_period_sec: float = 0.05) -> None:
     """
-    Terminates a process and all its child/grandchild processes on Linux.
-    Uses POSIX process group signaling (os.killpg) and psutil recursive tree
-    termination as defense-in-depth.
+    Terminates a process and all its child/grandchild processes.
+    Uses POSIX process group signaling (os.killpg) on POSIX and psutil recursive
+    process tree termination across all platforms.
     """
-    # 1. Enumerate children using psutil before signals if possible
+    # 1. Enumerate parent and children using psutil before signals if possible
+    parent_proc = None
     children = []
     try:
         import psutil
         try:
-            parent = psutil.Process(pid)
-            children = parent.children(recursive=True)
+            parent_proc = psutil.Process(pid)
+            children = parent_proc.children(recursive=True)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
+            parent_proc = None
             children = []
     except ImportError:
         children = []
 
-    # 2. Get process group ID
+    # 2. Get process group ID (POSIX only)
     pgid = None
-    try:
-        pgid = os.getpgid(pid)
-    except (ProcessLookupError, OSError):
-        pass
+    if os.name == "posix" and hasattr(os, "getpgid"):
+        try:
+            pgid = os.getpgid(pid)
+        except (ProcessLookupError, OSError):
+            pass
 
-    # 3. SIGTERM to process group
-    if pgid is not None:
+    # 3. SIGTERM / terminate to process group and children
+    if pgid is not None and hasattr(os, "killpg"):
         try:
             os.killpg(pgid, signal.SIGTERM)
         except (ProcessLookupError, OSError):
+            pass
+    elif parent_proc is not None:
+        try:
+            parent_proc.terminate()
+        except Exception:
             pass
     else:
         try:
@@ -96,15 +107,21 @@ def terminate_process_tree(pid: int, grace_period_sec: float = 0.05) -> None:
     if grace_period_sec > 0:
         time.sleep(grace_period_sec)
 
-    # 4. SIGKILL to process group to guarantee no survivors
-    if pgid is not None:
+    # 4. SIGKILL / hard kill to guarantee no survivors
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    if pgid is not None and hasattr(os, "killpg"):
         try:
-            os.killpg(pgid, signal.SIGKILL)
+            os.killpg(pgid, sigkill)
         except (ProcessLookupError, OSError):
+            pass
+    elif parent_proc is not None:
+        try:
+            parent_proc.kill()
+        except Exception:
             pass
     else:
         try:
-            os.kill(pid, signal.SIGKILL)
+            os.kill(pid, sigkill)
         except (ProcessLookupError, OSError):
             pass
 
@@ -173,7 +190,20 @@ def execute_in_process(
 
     start_time = time.perf_counter()
     p = ctx.Process(target=_process_worker_entrypoint, args=(func, kwargs, send_conn))
-    p.start()
+    try:
+        if ctx.get_start_method() == "fork":
+            with _FORK_LOCK:
+                p.start()
+        else:
+            p.start()
+    except Exception as start_err:
+        duration_ms = (time.perf_counter() - start_time) * 1000
+        try:
+            send_conn.close()
+            recv_conn.close()
+        except Exception:
+            pass
+        return False, None, f"Failed to start isolated worker process: {start_err}", duration_ms
     send_conn.close()
 
     try:
@@ -185,11 +215,12 @@ def execute_in_process(
 
     if not has_data:
         # Hard timeout enforcement: terminate worker process and its children
-        terminate_process_tree(p.pid)
+        if p.pid:
+            terminate_process_tree(p.pid)
         p.join(timeout=0.5)
-        if p.is_alive():
+        if p.is_alive() and p.pid:
             try:
-                os.kill(p.pid, signal.SIGKILL)
+                os.kill(p.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
             except OSError:
                 pass
             p.join(timeout=0.2)

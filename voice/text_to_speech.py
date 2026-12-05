@@ -57,9 +57,10 @@ class TextToSpeech:
     """Text-to-Speech engine supporting Linux spd-say, pyttsx3, and safe text fallback."""
 
     def __init__(self, engine: str = TTS_ENGINE):
-        self.engine = engine
+        self.engine = (engine or "none").lower().strip()
         self.spd_say_available = shutil.which("spd-say") is not None
         self._pyttsx3_engine = None
+        self._speak_lock = threading.Lock()
 
         if self.engine == "pyttsx3":
             try:
@@ -69,7 +70,7 @@ class TextToSpeech:
                 logger.warning(f"pyttsx3 unavailable: {ex}")
 
     def speak(self, text: str, blocking: bool = False):
-        if not text or not text.strip():
+        if self.engine == "none" or not text or not text.strip():
             return
 
         sanitized_text = clean_for_speech(text)
@@ -79,9 +80,19 @@ class TextToSpeech:
         logger.info(f"Speaking: '{sanitized_text[:60]}...'")
 
         if blocking:
-            self._speak_internal(sanitized_text)
+            with self._speak_lock:
+                self._speak_internal(sanitized_text)
         else:
-            thread = threading.Thread(target=self._speak_internal, args=(sanitized_text,), daemon=True)
+            def _guarded_speak(msg: str):
+                if not self._speak_lock.acquire(blocking=False):
+                    logger.debug("Skipping overlapping non-blocking TTS utterance.")
+                    return
+                try:
+                    self._speak_internal(msg)
+                finally:
+                    self._speak_lock.release()
+
+            thread = threading.Thread(target=_guarded_speak, args=(sanitized_text,), daemon=True)
             thread.start()
 
     def _speak_internal(self, text: str):

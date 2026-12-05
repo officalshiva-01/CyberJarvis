@@ -1,5 +1,8 @@
+import os
 from enum import Enum
 from typing import NamedTuple, Optional
+
+from config import AUTO_APPROVE_READ_ONLY, REQUIRE_CONFIRMATION_FOR_MUTATING
 
 
 class RiskLevel(str, Enum):
@@ -54,9 +57,27 @@ class SecurityPolicy:
     Rules are guardrails, not the brain.
     """
 
-    def __init__(self, allow_auto_read: bool = True, allow_auto_mutating: bool = False):
-        self.allow_auto_read = allow_auto_read
-        self.allow_auto_mutating = allow_auto_mutating
+    def __init__(self, allow_auto_read: Optional[bool] = None, allow_auto_mutating: Optional[bool] = None):
+        if allow_auto_read is None:
+            env_read = os.getenv("CYBERJARVIS_AUTO_APPROVE_READ_ONLY")
+            self.allow_auto_read = (
+                env_read.lower() in ("true", "1", "yes")
+                if env_read is not None
+                else AUTO_APPROVE_READ_ONLY
+            )
+        else:
+            self.allow_auto_read = allow_auto_read
+
+        if allow_auto_mutating is None:
+            env_mut = os.getenv("CYBERJARVIS_REQUIRE_CONFIRMATION")
+            req_mut = (
+                env_mut.lower() in ("true", "1", "yes")
+                if env_mut is not None
+                else REQUIRE_CONFIRMATION_FOR_MUTATING
+            )
+            self.allow_auto_mutating = not req_mut
+        else:
+            self.allow_auto_mutating = allow_auto_mutating
 
     def evaluate(
         self,
@@ -93,10 +114,16 @@ class SecurityPolicy:
 
         # Read-only operations
         if is_read_only and risk_level in (RiskLevel.LOW, RiskLevel.MEDIUM):
+            if self.allow_auto_read:
+                return PolicyDecision(
+                    allowed=True,
+                    requires_confirmation=False,
+                    reason="Safe read-only operation.",
+                )
             return PolicyDecision(
                 allowed=True,
-                requires_confirmation=False,
-                reason="Safe read-only operation.",
+                requires_confirmation=True,
+                reason=f"Read-only operation '{tool_name}' requires user permission.",
             )
 
         return PolicyDecision(

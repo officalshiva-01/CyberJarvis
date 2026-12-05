@@ -5,7 +5,7 @@ from tools.registry import registry
 from tools.schemas import IsolationMode
 from security.policy import RiskLevel, PermissionLevel
 
-DEFAULT_OWNER = "officialshiva-01"
+DEFAULT_OWNER = "officalshiva-01"
 DEFAULT_REPO = "CyberJarvis"
 
 

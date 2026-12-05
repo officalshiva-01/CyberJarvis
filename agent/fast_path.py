@@ -17,6 +17,8 @@ from memory import (
     delete_memory,
 )
 from tools.registry import registry
+from security.policy import SecurityPolicy
+from security.confirmation import ConfirmationHandler
 from observability.logging import get_logger
 
 logger = get_logger("CyberJarvis.FastPath")
@@ -27,6 +29,34 @@ GREETING_WORDS = {"hello", "hi", "hey", "namaste", "greetings", "yo"}
 
 class FastPathHandler:
     """Executes deterministic queries directly without invoking the LLM."""
+
+    def __init__(
+        self,
+        policy: Optional[SecurityPolicy] = None,
+        confirmation_handler: Optional[ConfirmationHandler] = None,
+    ):
+        self.policy = policy or SecurityPolicy()
+        self.confirmation_handler = confirmation_handler or ConfirmationHandler()
+
+    def _exec_tool(self, tool_name: str, user_request: str, parameters: Optional[dict] = None) -> ToolResult:
+        return registry.execute(
+            tool_name=tool_name,
+            parameters=parameters or {},
+            policy=self.policy,
+            confirmation_handler=self.confirmation_handler,
+            user_request=user_request,
+        )
+
+    @staticmethod
+    def _rejected_response(intent: str, goal: str, result: ToolResult) -> AgentResponse:
+        msg = result.error or f"Action '{result.tool_name}' was not permitted."
+        return AgentResponse(
+            answer=f"⚠️ **Permission Required / Cancelled**: {msg}",
+            spoken_summary="Action was cancelled because permission was not granted.",
+            completed=True,
+            plan=AgentPlan(intent=intent, goal=goal, steps=[PlanStep(tool=result.tool_name)]),
+            tool_results=[result],
+        )
 
     def try_handle(self, user_input: str) -> Optional[AgentResponse]:
         text = normalize_transcript(user_input)
@@ -119,6 +149,9 @@ class FastPathHandler:
         # 1f. User Memory Retention & Deletion commands (Phase 7 & Requirement 10)
         if text.startswith(("remember this", "remember that", "remember :", "remember:")):
             return self._handle_remember_query(text)
+
+        if text.startswith("confirm forget"):
+            return self._handle_confirm_forget_query(text)
 
         if text.startswith(("forget this", "forget that", "forget :", "forget:")):
             return self._handle_forget_query(text)
@@ -481,19 +514,54 @@ class FastPathHandler:
             return AgentResponse(answer=answer, spoken_summary=answer, completed=True)
 
         target = candidates[0]
-        if target.importance >= 4:
+        if target.importance >= 4 or not self.policy.allow_auto_read:
             answer = (
-                f"⚠️ **Confirmation Required**: The memory \"{target.content}\" has high importance "
-                f"({target.importance}/5). Deleting important memories requires confirmation.\n"
+                f"⚠️ **Confirmation Required**: The memory \"{target.content}\" requires confirmation "
+                f"before deletion (importance {target.importance}/5).\n"
                 f"To confirm deletion, please execute: `confirm forget {clean_target}`."
             )
-            spoken = f"Memory {target.content} is marked as important. Deletion requires confirmation."
+            spoken = f"Deleting memory {target.content} requires confirmation."
             return AgentResponse(answer=answer, spoken_summary=spoken, completed=True)
 
         delete_memory(target.id, confirmed=True)
+        self._remove_legacy_fact(target.content)
         answer = f"🗑️ **Memory Deleted**: Successfully removed memory: \"{target.content}\"."
         spoken = f"I have forgotten: {target.content}."
         return AgentResponse(answer=answer, spoken_summary=spoken, completed=True)
+
+    def _handle_confirm_forget_query(self, text: str) -> AgentResponse:
+        """Execute confirmed deletion of important stored memories."""
+        clean_target = re.sub(r"^confirm\s+forget[:\s]*", "", text, flags=re.IGNORECASE).strip()
+        if not clean_target:
+            answer = "Please specify which memory to delete after `confirm forget`."
+            return AgentResponse(answer=answer, spoken_summary=answer, completed=True)
+
+        candidates = retrieve_memories(query=clean_target, memory_type="USER_PROFILE", limit=5)
+        if not candidates:
+            candidates = retrieve_memories(query=clean_target, limit=5)
+
+        if not candidates:
+            answer = f"I could not find any stored memory matching: '{clean_target}'."
+            return AgentResponse(answer=answer, spoken_summary=answer, completed=True)
+
+        target = candidates[0]
+        delete_memory(target.id, confirmed=True)
+        self._remove_legacy_fact(target.content)
+        answer = f"🗑️ **Memory Deleted**: Confirmed and removed memory: \"{target.content}\"."
+        spoken = f"Confirmed. I have forgotten: {target.content}."
+        return AgentResponse(answer=answer, spoken_summary=spoken, completed=True)
+
+    @staticmethod
+    def _remove_legacy_fact(content: str) -> None:
+        """Keep legacy facts table consistent when a USER_PROFILE memory is forgotten."""
+        try:
+            from memory.store import get_connection
+            conn = get_connection()
+            conn.execute("DELETE FROM facts WHERE fact = ?", (content,))
+            conn.commit()
+            conn.close()
+        except Exception as ex:
+            logger.debug(f"Failed to clean legacy fact '{content}': {ex}")
 
     def _handle_name_query(self) -> AgentResponse:
         facts = get_facts(limit=50)
@@ -598,14 +666,13 @@ class FastPathHandler:
         )
 
     def _handle_cpu_query(self) -> AgentResponse:
-        from tools.diagnostic_tools import get_cpu_usage
-        start_t = time.perf_counter()
-        cpu_val = get_cpu_usage()
-        dur_ms = (time.perf_counter() - start_t) * 1000
+        result = self._exec_tool("get_cpu_usage", user_request="check cpu usage")
+        if not result.success:
+            return self._rejected_response("check_cpu", "Check CPU usage", result)
+        cpu_val = result.output
         answer = f"Current CPU utilization is **{cpu_val}%**."
         spoken = f"Current CPU utilization is {cpu_val} percent."
         step = PlanStep(tool="get_cpu_usage", parameters={}, explanation="Check CPU usage percentage")
-        result = ToolResult(tool_name="get_cpu_usage", success=True, output=cpu_val, duration_ms=round(dur_ms, 2))
         return AgentResponse(
             answer=answer,
             spoken_summary=spoken,
@@ -615,17 +682,16 @@ class FastPathHandler:
         )
 
     def _handle_memory_query(self) -> AgentResponse:
-        from tools.diagnostic_tools import get_memory_usage
-        start_t = time.perf_counter()
-        mem_data = get_memory_usage()
-        dur_ms = (time.perf_counter() - start_t) * 1000
+        result = self._exec_tool("get_memory_usage", user_request="check memory usage")
+        if not result.success:
+            return self._rejected_response("check_memory", "Check memory usage", result)
+        mem_data = result.output
         pct = mem_data.get("percent", 0.0) if isinstance(mem_data, dict) else 0.0
         used = mem_data.get("used_gb", 0.0) if isinstance(mem_data, dict) else 0.0
         total = mem_data.get("total_gb", 0.0) if isinstance(mem_data, dict) else 0.0
         answer = f"Virtual RAM usage: **{pct}%** ({used} GB / {total} GB)."
         spoken = f"RAM usage is {pct} percent."
         step = PlanStep(tool="get_memory_usage", parameters={}, explanation="Check RAM usage")
-        result = ToolResult(tool_name="get_memory_usage", success=True, output=mem_data, duration_ms=round(dur_ms, 2))
         return AgentResponse(
             answer=answer,
             spoken_summary=spoken,
@@ -635,16 +701,15 @@ class FastPathHandler:
         )
 
     def _handle_disk_query(self) -> AgentResponse:
-        from tools.diagnostic_tools import get_disk_usage
-        start_t = time.perf_counter()
-        disk_data = get_disk_usage()
-        dur_ms = (time.perf_counter() - start_t) * 1000
+        result = self._exec_tool("get_disk_usage", user_request="check disk usage")
+        if not result.success:
+            return self._rejected_response("check_disk", "Check disk usage", result)
+        disk_data = result.output
         pct = disk_data.get("percent", 0.0) if isinstance(disk_data, dict) else 0.0
         free = disk_data.get("free_gb", 0.0) if isinstance(disk_data, dict) else 0.0
         answer = f"Root disk usage: **{pct}%** with **{free} GB** free space remaining."
         spoken = f"Disk usage is {pct} percent with {free} gigabytes free."
         step = PlanStep(tool="get_disk_usage", parameters={}, explanation="Check root disk usage")
-        result = ToolResult(tool_name="get_disk_usage", success=True, output=disk_data, duration_ms=round(dur_ms, 2))
         return AgentResponse(
             answer=answer,
             spoken_summary=spoken,
@@ -654,15 +719,14 @@ class FastPathHandler:
         )
 
     def _handle_uptime_query(self) -> AgentResponse:
-        from tools.system_tools import get_uptime
-        start_t = time.perf_counter()
-        uptime_data = get_uptime()
-        dur_ms = (time.perf_counter() - start_t) * 1000
+        result = self._exec_tool("get_uptime", user_request="check system uptime")
+        if not result.success:
+            return self._rejected_response("get_uptime", "Check system uptime", result)
+        uptime_data = result.output
         readable = uptime_data.get("human_readable", "unknown") if isinstance(uptime_data, dict) else str(uptime_data)
         answer = f"System uptime: **{readable}**."
         spoken = f"System has been up for {readable}."
         step = PlanStep(tool="get_uptime", parameters={}, explanation="Check system uptime")
-        result = ToolResult(tool_name="get_uptime", success=True, output=uptime_data, duration_ms=round(dur_ms, 2))
         return AgentResponse(
             answer=answer,
             spoken_summary=spoken,
@@ -672,14 +736,13 @@ class FastPathHandler:
         )
 
     def _handle_time_query(self) -> AgentResponse:
-        from tools.action_tools import get_time
-        start_t = time.perf_counter()
-        curr_time = get_time()
-        dur_ms = (time.perf_counter() - start_t) * 1000
+        result = self._exec_tool("get_time", user_request="what time is it")
+        if not result.success:
+            return self._rejected_response("get_time", "Get current time", result)
+        curr_time = result.output
         answer = f"The current system time is **{curr_time}**."
         spoken = f"The time is {curr_time}."
         step = PlanStep(tool="get_time", parameters={}, explanation="Check system clock")
-        result = ToolResult(tool_name="get_time", success=True, output=curr_time, duration_ms=round(dur_ms, 2))
         return AgentResponse(
             answer=answer,
             spoken_summary=spoken,
@@ -689,14 +752,13 @@ class FastPathHandler:
         )
 
     def _handle_date_query(self) -> AgentResponse:
-        from tools.action_tools import get_date
-        start_t = time.perf_counter()
-        curr_date = get_date()
-        dur_ms = (time.perf_counter() - start_t) * 1000
+        result = self._exec_tool("get_date", user_request="what date is it")
+        if not result.success:
+            return self._rejected_response("get_date", "Get current date", result)
+        curr_date = result.output
         answer = f"Today is **{curr_date}**."
         spoken = f"Today is {curr_date}."
         step = PlanStep(tool="get_date", parameters={}, explanation="Check system calendar")
-        result = ToolResult(tool_name="get_date", success=True, output=curr_date, duration_ms=round(dur_ms, 2))
         return AgentResponse(
             answer=answer,
             spoken_summary=spoken,
@@ -706,14 +768,13 @@ class FastPathHandler:
         )
 
     def _handle_directory_query(self) -> AgentResponse:
-        from tools.action_tools import get_current_directory
-        start_t = time.perf_counter()
-        cwd = get_current_directory()
-        dur_ms = (time.perf_counter() - start_t) * 1000
+        result = self._exec_tool("get_current_directory", user_request="get current directory")
+        if not result.success:
+            return self._rejected_response("get_current_directory", "Get working directory", result)
+        cwd = result.output
         answer = f"Current working directory: `{cwd}`"
         spoken = f"Current directory is {cwd}."
         step = PlanStep(tool="get_current_directory", parameters={}, explanation="Get current working directory")
-        result = ToolResult(tool_name="get_current_directory", success=True, output=cwd, duration_ms=round(dur_ms, 2))
         return AgentResponse(
             answer=answer,
             spoken_summary=spoken,
@@ -723,12 +784,11 @@ class FastPathHandler:
         )
 
     def _handle_files_query(self) -> AgentResponse:
-        from tools.file_tools import list_project_files
-        start_t = time.perf_counter()
-        items = list_project_files()
-        dur_ms = (time.perf_counter() - start_t) * 1000
+        result = self._exec_tool("list_project_files", user_request="list project files")
+        if not result.success:
+            return self._rejected_response("list_project_files", "List files", result)
+        items = result.output if isinstance(result.output, list) else []
         step = PlanStep(tool="list_project_files", parameters={}, explanation="List project workspace files")
-        result = ToolResult(tool_name="list_project_files", success=True, output=items, duration_ms=round(dur_ms, 2))
 
         lines = [f"**CyberJarvis Project Files ({len(items)} items):**"]
         for it in items[:15]:
@@ -748,7 +808,9 @@ class FastPathHandler:
         )
 
     def _handle_git_status_query(self) -> AgentResponse:
-        result = registry.execute("git_status", user_request="check git status")
+        result = self._exec_tool("git_status", user_request="check git status")
+        if not result.success:
+            return self._rejected_response("get_git_status", "Check Git status", result)
         status = result.output if isinstance(result.output, dict) else {}
         step = PlanStep(tool="git_status", parameters={}, explanation="Check Git status")
 
@@ -776,12 +838,11 @@ class FastPathHandler:
         )
 
     def _handle_connectivity_query(self) -> AgentResponse:
-        from tools.network_tools import check_network_connectivity
-        start_t = time.perf_counter()
-        net = check_network_connectivity()
-        dur_ms = (time.perf_counter() - start_t) * 1000
+        result = self._exec_tool("check_network_connectivity", user_request="check internet")
+        if not result.success:
+            return self._rejected_response("check_connectivity", "Check internet", result)
+        net = result.output if isinstance(result.output, dict) else {}
         step = PlanStep(tool="check_network_connectivity", parameters={}, explanation="Verify internet connectivity")
-        result = ToolResult(tool_name="check_network_connectivity", success=True, output=net, duration_ms=round(dur_ms, 2))
 
         if net.get("connected"):
             answer = "🟢 **Internet Status**: Connected and online (Public DNS reachable)."

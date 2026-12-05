@@ -17,7 +17,7 @@ from security.policy import RiskLevel, PermissionLevel
     permission_level=PermissionLevel.READ_ONLY,
     is_read_only=True,
     risk_level=RiskLevel.LOW,
-    isolation=IsolationMode.PROCESS,
+    isolation=IsolationMode.THREAD,
 )
 def check_network_connectivity(host: str = "1.1.1.1", port: int = 53) -> Dict[str, Any]:
     sock = None

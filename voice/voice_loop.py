@@ -16,13 +16,21 @@ VOICE_EXIT_COMMANDS = {"exit", "quit", "goodbye", "bye", "stop", "terminate", "b
 class VoiceAssistantLoop:
     """Production voice-driven conversation loop."""
 
-    def __init__(self, gateway: Optional[AgentGateway] = None, model: str = DEFAULT_MODEL):
+    def __init__(
+        self,
+        gateway: Optional[AgentGateway] = None,
+        model: str = DEFAULT_MODEL,
+        policy=None,
+    ):
         self.stt = SpeechToText()
         self.tts = TextToSpeech()
         self.model = model
 
         def on_agent_status(status_msg: str):
             print(f"  ⏳ {status_msg}")
+
+        negative_words = {"no", "nope", "nah", "cancel", "stop", "reject", "deny", "don't", "dont", "never", "abort", "not"}
+        affirmative_words = {"yes", "yeah", "yep", "proceed", "confirm", "confirmed", "sure", "ok", "okay", "affirmative", "ha", "haan"}
 
         def voice_confirm(prompt_text: str) -> bool:
             clean_prompt = prompt_text.replace("[y/N]", "").strip()
@@ -33,24 +41,43 @@ class VoiceAssistantLoop:
             if not ans:
                 return False
             clean_ans = ans.lower().strip()
-            authorized = any(w in clean_ans for w in ["yes", "y", "proceed", "confirm", "sure", "ok", "okay", "ha", "haan"])
+            tokens = set(re.findall(r"[a-z']+", clean_ans))
+            if tokens.intersection(negative_words):
+                authorized = False
+            else:
+                authorized = (clean_ans == "y") or bool(tokens.intersection(affirmative_words))
             print(f"Voice confirmation response: '{clean_ans}' -> {'CONFIRMED' if authorized else 'REJECTED'}")
             return authorized
 
         if gateway is None:
             from security.confirmation import ConfirmationHandler
             from agent.agent_core import AgentCore
+            from agent.diagnostic_path import DiagnosticPathHandler
             from agent.executor import PlanExecutor
+            from agent.fast_path import FastPathHandler
             from security.policy import SecurityPolicy
 
+            sec_policy = policy or SecurityPolicy()
             conf_handler = ConfirmationHandler(voice_prompt_fn=voice_confirm)
             executor = PlanExecutor(
-                policy=SecurityPolicy(),
+                policy=sec_policy,
                 confirmation_handler=conf_handler,
                 step_callback=lambda s: print(f"  🔧 {s}"),
             )
-            agent_core = AgentCore(executor=executor, on_status_change=on_agent_status)
-            self.gateway = AgentGateway(agent_core=agent_core, on_status_change=on_agent_status)
+            agent_core = AgentCore(executor=executor, model=model, on_status_change=on_agent_status)
+            fast_path = FastPathHandler(policy=sec_policy, confirmation_handler=conf_handler)
+            diagnostic_path = DiagnosticPathHandler(
+                policy=sec_policy,
+                confirmation_handler=conf_handler,
+                on_status_change=on_agent_status,
+            )
+            self.gateway = AgentGateway(
+                agent_core=agent_core,
+                fast_path=fast_path,
+                diagnostic_path=diagnostic_path,
+                model=model,
+                on_status_change=on_agent_status,
+            )
         else:
             self.gateway = gateway
 

@@ -3,9 +3,10 @@ import json
 from typing import Dict, Any, Optional, List
 import ollama
 
-from config import DEFAULT_MODEL
+from config import DEFAULT_MODEL, OLLAMA_TIMEOUT_SECONDS
 from agent.schemas import AgentPlan, PlanStep
 from agent.state import ConversationState
+from agent.llm_utils import call_with_timeout, get_bounded_ollama_options
 from observability.logging import get_logger
 
 logger = get_logger("CyberJarvis.Planner")
@@ -199,13 +200,11 @@ STRICT RULES:
 
         messages = self.build_prompt(user_input, state)
         try:
-            response = ollama.chat(
-                model=self.model,
-                messages=messages,
-                options={
-                    "temperature": 0.1,
-                    "num_predict": 250,
-                },
+            opts = get_bounded_ollama_options({"temperature": 0.1, "num_predict": 250})
+            response = call_with_timeout(
+                lambda: ollama.chat(model=self.model, messages=messages, options=opts),
+                timeout_seconds=OLLAMA_TIMEOUT_SECONDS,
+                label="Ollama planner",
             )
             raw_content = response.get("message", {}).get("content", "")
             logger.debug(f"Planner LLM raw response: {raw_content}")

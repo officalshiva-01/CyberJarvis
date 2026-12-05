@@ -1,7 +1,9 @@
+import threading
 from typing import Optional, Callable
 from observability.logging import get_logger
 
 logger = get_logger("CyberJarvis.Security")
+_CONFIRM_LOCK = threading.Lock()
 
 
 def format_confirmation_prompt(tool_name: str, reason: str, details: Optional[dict] = None) -> str:
@@ -30,20 +32,21 @@ class ConfirmationHandler:
         prompt_text = format_confirmation_prompt(tool_name, reason, details)
         logger.warning(f"Requesting confirmation for '{tool_name}': {prompt_text}")
 
-        # If custom voice/interactive prompt function provided:
-        if self.voice_prompt_fn:
-            return self.voice_prompt_fn(prompt_text)
+        with _CONFIRM_LOCK:
+            # If custom voice/interactive prompt function provided:
+            if self.voice_prompt_fn:
+                return self.voice_prompt_fn(prompt_text)
 
-        # Standard terminal confirmation
-        print(f"\n⚠️  {prompt_text}", end=" ", flush=True)
-        try:
-            choice = input().strip().lower()
-            authorized = choice in ("yes", "y")
-            if authorized:
-                logger.info(f"Action '{tool_name}' was confirmed by user.")
-            else:
-                logger.info(f"Action '{tool_name}' was rejected by user.")
-            return authorized
-        except (KeyboardInterrupt, EOFError):
-            print("\nAction cancelled.")
-            return False
+            # Standard terminal confirmation
+            print(f"\n⚠️  {prompt_text}", end=" ", flush=True)
+            try:
+                choice = input().strip().lower()
+                authorized = choice in ("yes", "y")
+                if authorized:
+                    logger.info(f"Action '{tool_name}' was confirmed by user.")
+                else:
+                    logger.info(f"Action '{tool_name}' was rejected by user.")
+                return authorized
+            except (KeyboardInterrupt, EOFError):
+                print("\nAction cancelled.")
+                return False

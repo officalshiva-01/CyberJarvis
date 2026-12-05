@@ -68,7 +68,7 @@ class PlanExecutor:
                         user_request=user_req,
                     )
 
-            max_workers = min(len(readonly_steps), 8)
+            max_workers = min(len(readonly_steps), 4)
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 future_to_step = {executor.submit(_execute_single, step): step for step in readonly_steps}
                 for future in as_completed(future_to_step):
@@ -135,6 +135,7 @@ class PlanExecutor:
                         parameters={"limit": 3, "sort_by": "memory"},
                         policy=self.policy,
                         confirmation_handler=self.confirmation_handler,
+                        user_request=user_req,
                     )
                     results.append(proc_res)
                     executed_tools.add("get_top_processes")

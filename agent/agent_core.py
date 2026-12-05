@@ -7,6 +7,7 @@ from agent.executor import PlanExecutor
 from agent.evaluator import Evaluator
 from agent.task_profile import AgentTaskProfile, classify_agent_task_profile
 from agent.project_context import ProjectContextCollector
+from config import DEFAULT_MODEL
 from memory import init_db, save_memory, save_fact, get_facts
 from security.policy import SecurityPolicy
 from security.confirmation import ConfirmationHandler
@@ -26,11 +27,15 @@ class AgentCore:
         project_collector: Optional[ProjectContextCollector] = None,
         state: Optional[ConversationState] = None,
         on_status_change: Optional[Callable[[str], None]] = None,
+        model: str = DEFAULT_MODEL,
+        policy: Optional[SecurityPolicy] = None,
+        confirmation_handler: Optional[ConfirmationHandler] = None,
     ):
         init_db()
+        self.model = model
         self.state = state or ConversationState()
-        self.planner = planner or Planner()
-        self.evaluator = evaluator or Evaluator()
+        self.planner = planner or Planner(model=model)
+        self.evaluator = evaluator or Evaluator(model=model)
         self.project_collector = project_collector or ProjectContextCollector()
         self.on_status = on_status_change or (lambda s: None)
 
@@ -38,8 +43,8 @@ class AgentCore:
             self.on_status(f"🔧 {tool_name}")
 
         self.executor = executor or PlanExecutor(
-            policy=SecurityPolicy(),
-            confirmation_handler=ConfirmationHandler(),
+            policy=policy or SecurityPolicy(),
+            confirmation_handler=confirmation_handler or ConfirmationHandler(),
             step_callback=step_callback,
         )
 
@@ -399,6 +404,7 @@ class AgentCore:
                 query=user_input_clean,
                 tool_results=tool_results,
                 evidence=evidence,
+                model=self.model,
             )
             clean_answer, spoken_summary, synthesis_ms = synth_res
             synthesis_status = getattr(synth_res, "status", "SUCCESS")
@@ -528,8 +534,18 @@ class AgentCore:
     def _parse_github_target(self, text: str) -> tuple[str, str]:
         import re
         from integrations.github_api import DEFAULT_OWNER, DEFAULT_REPO
+        url_match = re.search(
+            r"github\.com/([a-zA-Z0-9_\-\.]+)/([a-zA-Z0-9_\-\.]+)",
+            text,
+            re.IGNORECASE,
+        )
+        if url_match:
+            repo_name = url_match.group(2)
+            if repo_name.endswith(".git"):
+                repo_name = repo_name[:-4]
+            return url_match.group(1), repo_name
         match = re.search(r"\b([a-zA-Z0-9_\-\.]+)/([a-zA-Z0-9_\-\.]+)\b", text)
-        if match:
+        if match and match.group(1).lower() != "github.com":
             return match.group(1), match.group(2)
         return DEFAULT_OWNER, DEFAULT_REPO
 

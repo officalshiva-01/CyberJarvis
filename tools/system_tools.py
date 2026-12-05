@@ -63,7 +63,9 @@ def get_swap_usage() -> dict:
 @registry.register(
     name="get_disk_usage",
     description="Get disk space usage for the root filesystem.",
-    parameters={},
+    parameters={
+        "path": {"type": "string", "description": "Filesystem path to check (default '/')", "default": "/"},
+    },
     permission_level=PermissionLevel.READ_ONLY,
     is_read_only=True,
     risk_level=RiskLevel.LOW,

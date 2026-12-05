@@ -2,8 +2,17 @@ services:
   ollama:
     image: ollama/ollama:latest
     container_name: cyberjarvis-ollama
+    environment:
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
     volumes:
       - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
     restart: unless-stopped
 
   cyberjarvis:
@@ -12,13 +21,16 @@ services:
       dockerfile: Dockerfile
     container_name: cyberjarvis
     depends_on:
-      - ollama
+      ollama:
+        condition: service_healthy
     stdin_open: true
     tty: true
     environment:
       CYBERJARVIS_DB_PATH: /data/cyberjarvis.db
       OLLAMA_HOST: http://ollama:11434
       CYBERJARVIS_MODEL: phi3:mini
+      OMP_NUM_THREADS: "1"
+      CYBERJARVIS_STT_CPU_THREADS: "2"
     volumes:
       - cyberjarvis_data:/data
 

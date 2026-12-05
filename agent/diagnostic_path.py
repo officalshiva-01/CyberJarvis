@@ -29,11 +29,13 @@ class DiagnosticPathHandler:
         self,
         analyzer: Optional[DiagnosticAnalyzer] = None,
         on_status_change: Optional[Callable[[str], None]] = None,
+        policy: Optional[SecurityPolicy] = None,
+        confirmation_handler: Optional[ConfirmationHandler] = None,
     ):
         self.analyzer = analyzer or DiagnosticAnalyzer()
         self.on_status = on_status_change or (lambda s: None)
-        self.policy = SecurityPolicy()
-        self.confirmation_handler = ConfirmationHandler()
+        self.policy = policy or SecurityPolicy()
+        self.confirmation_handler = confirmation_handler or ConfirmationHandler()
 
     def handle(self, user_input: str) -> Tuple[AgentResponse, float, float, float]:
         """
@@ -141,25 +143,29 @@ class DiagnosticPathHandler:
         results: List[ToolResult] = []
 
         def _run_single(tool_name: str, params: Dict[str, Any]) -> ToolResult:
-            return registry.execute(
+            res = registry.execute(
                 tool_name=tool_name,
                 parameters=params,
                 policy=self.policy,
                 confirmation_handler=self.confirmation_handler,
             )
+            if res.verification_details is None:
+                res.verification_details = {"parameters": dict(params)}
+            return res
 
         start_wall = time.perf_counter()
-        max_workers = min(len(tool_specs), 8)
+        max_workers = min(len(tool_specs), 4)
 
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = [executor.submit(_run_single, name, params) for name, params in tool_specs]
-            for f in as_completed(futures):
+            future_to_spec = {executor.submit(_run_single, name, params): (name, params) for name, params in tool_specs}
+            for f in as_completed(future_to_spec):
+                name, params = future_to_spec[f]
                 try:
                     res = f.result()
                     results.append(res)
                 except Exception as ex:
-                    logger.error(f"Parallel diagnostic tool failed: {ex}")
-                    results.append(ToolResult(tool_name="unknown", success=False, error=str(ex)))
+                    logger.error(f"Parallel diagnostic tool '{name}' failed: {ex}")
+                    results.append(ToolResult(tool_name=name, success=False, error=str(ex)))
 
         parallel_ms = (time.perf_counter() - start_wall) * 1000
         sequential_ms = sum(r.duration_ms for r in results)

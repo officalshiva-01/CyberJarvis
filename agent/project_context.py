@@ -17,6 +17,7 @@ import ollama
 from config import DEFAULT_MODEL, PROJECT_ROOT
 from agent.schemas import AgentPlan, PlanStep
 from agent.task_profile import AgentTaskProfile
+from agent.llm_utils import call_with_timeout, get_bounded_ollama_options
 from tools.schemas import ToolResult
 from observability.logging import get_logger
 
@@ -289,28 +290,13 @@ class ArchitectureMapper:
 
 
 def _call_ollama_with_timeout(model: str, messages: list, options: dict, timeout_seconds: float) -> dict:
-    """Execute Ollama chat with strict timeout failsafe on a daemon thread."""
-    result_box: List[Any] = [None]
-    exc_box: List[Optional[Exception]] = [None]
-    done_event = threading.Event()
-
-    def worker():
-        try:
-            # Calling ollama.chat directly allows unit test unittest.mock patches to intercept cleanly
-            result_box[0] = ollama.chat(model=model, messages=messages, options=options)
-        except Exception as e:
-            exc_box[0] = e
-        finally:
-            done_event.set()
-
-    thread = threading.Thread(target=worker, daemon=True)
-    thread.start()
-    finished = done_event.wait(timeout=timeout_seconds)
-    if not finished:
-        raise TimeoutError(f"Ollama synthesis timed out after {timeout_seconds}s")
-    if exc_box[0] is not None:
-        raise exc_box[0]
-    return result_box[0]
+    """Execute Ollama chat with strict timeout failsafe and bounded CPU/context options."""
+    bounded_opts = get_bounded_ollama_options(options)
+    return call_with_timeout(
+        lambda: ollama.chat(model=model, messages=messages, options=bounded_opts),
+        timeout_seconds=timeout_seconds,
+        label="Ollama synthesis",
+    )
 
 
 class SynthesisResult(tuple):

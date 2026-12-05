@@ -25,7 +25,7 @@ from observability.logging import get_logger
 
 logger = get_logger("CyberJarvis.STTEngine")
 
-CHROMIUM_KEY = "AIzaSyBOti4mM-6x9WDnZIjIeyEU21OpBXqWBgw"
+GOOGLE_STT_API_KEY = os.getenv("CYBERJARVIS_GOOGLE_STT_KEY", "")
 
 
 class STTInitializationError(Exception):
@@ -77,6 +77,13 @@ class LocalWhisperSTTEngine(BaseSTTEngine):
         self.device = device
         self.compute_type = compute_type
         self.local_files_only = local_files_only
+        default_threads = max(1, min(2, os.cpu_count() or 1))
+        try:
+            env_threads = int(os.getenv("CYBERJARVIS_STT_CPU_THREADS", str(default_threads)))
+        except ValueError:
+            env_threads = default_threads
+        self.cpu_threads = max(1, min(env_threads, os.cpu_count() or 4))
+        self.num_workers = 1
         self.load_time_ms = 0.0
         self.last_inference_ms = 0.0
         self.model = None
@@ -84,9 +91,12 @@ class LocalWhisperSTTEngine(BaseSTTEngine):
         self._initialize_model()
 
     def _initialize_model(self):
-        # Enforce offline mode at the environment level to prevent accidental network requests
+        # Enforce offline mode and cap OpenMP/BLAS threads so local STT cannot saturate all CPU cores
         if self.local_files_only:
             os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ.setdefault("OMP_NUM_THREADS", str(self.cpu_threads))
+        os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+        os.environ.setdefault("MKL_NUM_THREADS", "1")
 
         load_start = time.perf_counter()
         try:
@@ -105,6 +115,8 @@ class LocalWhisperSTTEngine(BaseSTTEngine):
                 self.model_name,
                 device=self.device,
                 compute_type=self.compute_type,
+                cpu_threads=self.cpu_threads,
+                num_workers=self.num_workers,
                 local_files_only=self.local_files_only,
             )
             self.load_time_ms = round((time.perf_counter() - load_start) * 1000, 2)
@@ -249,10 +261,17 @@ class GoogleSTTEngine(BaseSTTEngine):
             "User-Agent": "CyberJarvis-Voice/2.0",
         }
 
+        api_key = os.getenv("CYBERJARVIS_GOOGLE_STT_KEY", GOOGLE_STT_API_KEY)
+        if not api_key:
+            logger.warning("Network STT requested without CYBERJARVIS_GOOGLE_STT_KEY configured.")
+            self.last_stt_request_ms = 0.0
+            self.last_inference_ms = 0.0
+            return None
+
         stt_request_start = time.perf_counter()
         client = self._get_client()
         for lang in self.languages:
-            url = f"https://www.google.com/speech-api/v2/recognize?client=chromium&lang={lang}&key={CHROMIUM_KEY}&pFilter=0"
+            url = f"https://www.google.com/speech-api/v2/recognize?client=chromium&lang={lang}&key={api_key}&pFilter=0"
             try:
                 resp = client.post(url, content=payload, headers=headers)
                 if resp.status_code == 200:

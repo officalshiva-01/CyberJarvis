@@ -14,12 +14,15 @@ import time
 from typing import Optional, Callable, Dict, Any
 from pydantic import BaseModel, Field
 
+from config import DEFAULT_MODEL
 from agent.schemas import AgentResponse, AgentPlan
 from agent.router import ExecutionRouter, RouteType, normalize_transcript, is_incomplete_transcript
 from agent.fast_path import FastPathHandler
 from agent.diagnostic_path import DiagnosticPathHandler
 from agent.information_path import InformationPathHandler
 from agent.agent_core import AgentCore
+from security.policy import SecurityPolicy
+from security.confirmation import ConfirmationHandler
 from observability.logging import get_logger
 
 logger = get_logger("CyberJarvis.Gateway")
@@ -142,13 +145,31 @@ class AgentGateway:
         information_path: Optional[InformationPathHandler] = None,
         router: Optional[ExecutionRouter] = None,
         on_status_change: Optional[Callable[[str], None]] = None,
+        model: str = DEFAULT_MODEL,
+        policy: Optional[SecurityPolicy] = None,
+        confirmation_handler: Optional[ConfirmationHandler] = None,
     ):
+        self.model = model
+        self.policy = policy or SecurityPolicy()
+        self.confirmation_handler = confirmation_handler or ConfirmationHandler()
         self.on_status = on_status_change or (lambda s: None)
         self.router = router or ExecutionRouter()
-        self.fast_path = fast_path or FastPathHandler()
-        self.diagnostic_path = diagnostic_path or DiagnosticPathHandler(on_status_change=self.on_status)
-        self.information_path = information_path or InformationPathHandler()
-        self.agent_core = agent_core or AgentCore(on_status_change=self.on_status)
+        self.fast_path = fast_path or FastPathHandler(
+            policy=self.policy,
+            confirmation_handler=self.confirmation_handler,
+        )
+        self.diagnostic_path = diagnostic_path or DiagnosticPathHandler(
+            on_status_change=self.on_status,
+            policy=self.policy,
+            confirmation_handler=self.confirmation_handler,
+        )
+        self.information_path = information_path or InformationPathHandler(model=model)
+        self.agent_core = agent_core or AgentCore(
+            model=model,
+            policy=self.policy,
+            confirmation_handler=self.confirmation_handler,
+            on_status_change=self.on_status,
+        )
 
     def process_user_request(
         self,
@@ -304,6 +325,12 @@ class AgentGateway:
         # 3. Tier 3b — Information / Direct LLM Path (Single focused response, 0 tools, 0 planner, 0 evaluator)
         if route_decision == RouteType.INFORMATION:
             logger.info("Routing command to Tier 3b Information Path...")
+            self.agent_core._detect_and_save_fact(clean_input)
+            try:
+                from memory.extraction import auto_extract_and_save_memory
+                auto_extract_and_save_memory(clean_input, source=source)
+            except Exception:
+                pass
             info_response, llm_ms = self.information_path.handle(clean_input)
 
             total_duration = breakdown.stt_ms + (time.perf_counter() - start_time) * 1000

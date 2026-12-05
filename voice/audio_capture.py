@@ -250,16 +250,16 @@ class AudioDeviceManager:
             if 1 <= ch <= 2 and not is_virtual:
                 physical_candidates.append(d)
 
-        # First pass: prefer physical candidate with signal
-        for d in physical_candidates:
-            ok, rms, peak, has_signal = AudioDeviceManager.probe_device(d["index"], duration=0.3)
+        # First pass: prefer physical candidate with signal (bounded to avoid probing dozens of nodes)
+        for d in physical_candidates[:3]:
+            ok, rms, peak, has_signal = AudioDeviceManager.probe_device(d["index"], duration=0.25)
             if ok and has_signal:
                 logger.info(f"Auto-selected responsive physical microphone: {d['name']} (Device ID: {d['index']})")
                 return d
 
         # Second pass: accept any physical candidate that opened successfully
-        for d in physical_candidates:
-            ok, rms, peak, has_signal = AudioDeviceManager.probe_device(d["index"], duration=0.2)
+        for d in physical_candidates[:3]:
+            ok, rms, peak, has_signal = AudioDeviceManager.probe_device(d["index"], duration=0.15)
             if ok:
                 logger.info(f"Auto-selected physical ALSA microphone: {d['name']} (Device ID: {d['index']})")
                 return d
@@ -472,13 +472,32 @@ class AudioCapture:
         vad_time_acc = 0.0
         calib_time_acc = 0.0
         chunks: List[bytes] = []
-
-        def audio_callback(indata, frames, time_info, status):
-            chunks.append(bytes(indata))
-
-        stream = None
         sr = self.sample_rate
         ch = self.channels
+        max_buffer_bytes = int(max(sr, 16000) * (max(timeout, phrase_time_limit) + 2.0) * 2 * max(ch, 1))
+        buffered_bytes = [0]
+
+        def audio_callback(indata, frames, time_info, status):
+            if buffered_bytes[0] < max_buffer_bytes:
+                raw_chunk = bytes(indata)
+                chunks.append(raw_chunk)
+                buffered_bytes[0] += len(raw_chunk)
+
+        def _tail_bytes(chunk_list: List[bytes], target_bytes: int) -> bytes:
+            if not chunk_list:
+                return b""
+            collected: List[bytes] = []
+            acc = 0
+            for c in reversed(chunk_list):
+                collected.append(c)
+                acc += len(c)
+                if acc >= target_bytes:
+                    break
+            collected.reverse()
+            joined = b"".join(collected)
+            return joined[-target_bytes:]
+
+        stream = None
 
         init_start = time.perf_counter()
         try:
@@ -534,6 +553,7 @@ class AudioCapture:
         startup_grace_period = 0.15
         calib_window = 0.10
         calib_trigger_time = startup_grace_period + calib_window
+        max_wall_seconds = max(timeout, phrase_time_limit) + startup_grace_period + 1.0
 
         try:
             with stream:
@@ -541,6 +561,15 @@ class AudioCapture:
                 while True:
                     time.sleep(check_interval)
                     elapsed = time.time() - start_time
+
+                    # Enforce timeout BEFORE checking chunks so silent/stalled streams never hang forever
+                    if not speech_started and elapsed > (timeout + startup_grace_period):
+                        logger.debug("Listen timed out: No speech detected.")
+                        break
+
+                    if elapsed > max_wall_seconds:
+                        logger.warning("Capture exceeded hard wall-clock deadline; stopping stream.")
+                        break
 
                     if not chunks:
                         continue
@@ -564,11 +593,11 @@ class AudioCapture:
                         calibrated = True
                         calib_time_acc = (time.perf_counter() - vad_calib_start) * 1000
 
-                    # Periodic VAD check
+                    # Periodic VAD check (tail-only join avoids O(N^2) allocation)
                     if calibrated:
                         vad_calc_start = time.perf_counter()
                         win_bytes = int(self.sample_rate * 0.10 * 2 * ch)
-                        recent_raw = b"".join(chunks)[-win_bytes:]
+                        recent_raw = _tail_bytes(chunks, win_bytes)
                         recent_pcm = convert_stereo_to_mono(recent_raw) if ch == 2 else recent_raw
                         current_rms = calculate_pcm_rms(recent_pcm)
                         current_peak = calculate_pcm_peak(recent_pcm)
@@ -591,11 +620,6 @@ class AudioCapture:
                             last_speech_time = time.time()
 
                         vad_time_acc += (time.perf_counter() - vad_calc_start)
-
-                    # 1. Timeout waiting for speech to begin
-                    if not speech_started and elapsed > (timeout + startup_grace_period):
-                        logger.debug("Listen timed out: No speech detected.")
-                        break
 
                     # 2. Silence detected after speech began
                     if speech_started and (time.time() - last_speech_time) > silence_timeout:
